@@ -1,0 +1,290 @@
+/*
+Paige Spencer
+10/21/2025-11/3/2025
+Lab 4 - Bluetooth Lab
+*/
+
+#include "mbed.h"
+#include <cstdint>
+#include <events/mbed_events.h>
+#include "ble/BLE.h"
+#include "ble/Gap.h"
+#include <AdvertisingDataSimpleBuilder.h>
+#include <ble/gatt/GattCharacteristic.h>
+#include <ble/gatt/GattService.h>
+#include "att_uuid.h"
+#include <USBSerial.h>
+
+USBSerial serial;
+Thread tempthread;
+static events::EventQueue event_queue(16 * EVENTS_EVENT_SIZE);
+
+// ---------- BLE Core Instances ----------
+BLE &bleinit = BLE::Instance();
+Gap &gap = bleinit.gap();
+GattServer &gatt_server = bleinit.gattServer();
+GattClient &gatt_client = bleinit.gattClient();
+
+int16_t TOUT = 0;
+
+using namespace ble;
+
+// ---------- Advertising Parameters ----------
+static const AdvertisingParameters advertising_parameters(
+    advertising_type_t::CONNECTABLE_UNDIRECTED,
+    adv_interval_t(millisecond_t(25)),
+    adv_interval_t(millisecond_t(50))
+);
+
+// ---------- BLE Configuration ----------
+static const UUID TEMP_MEASUREMENT_UUID(0x2A1C);     // Temperature Measurement Characteristic
+static const UUID TEMP_SERVICE_UUID(GattService::UUID_HEALTH_THERMOMETER_SERVICE);
+
+// 0x2A1C = 1 byte flags + 4 byte IEEE-11073 FLOAT
+static uint8_t temperature_payload[5] = {
+    0x00, // Flags: 0 = Celsius, no timestamp, no temperature type
+    0x00, 0x00, 0x00, 0x00
+};
+
+static GattCharacteristic temperature_characteristic(
+    TEMP_MEASUREMENT_UUID,
+    temperature_payload,
+    sizeof(temperature_payload),
+    sizeof(temperature_payload),
+    GattCharacteristic::BLE_GATT_CHAR_PROPERTIES_READ |
+    GattCharacteristic::BLE_GATT_CHAR_PROPERTIES_INDICATE
+);
+
+static GattCharacteristic *temperature_characteristic_table[] = { &temperature_characteristic };
+static GattService temperature_service(
+    TEMP_SERVICE_UUID,
+    temperature_characteristic_table,
+    (uint8_t)sizeof(temperature_characteristic_table) / sizeof(temperature_characteristic_table[0])
+);
+
+// ---------- GAP Event Handler ----------
+struct GapEventHandler : Gap::EventHandler {
+    void onScanRequestReceived(const ScanRequestEvent &event) override {
+        serial.printf("[GAP] Scan request from: %02X:%02X:%02X:%02X:%02X:%02X\r\n",
+            event.getPeerAddress()[5], event.getPeerAddress()[4], event.getPeerAddress()[3],
+            event.getPeerAddress()[2], event.getPeerAddress()[1], event.getPeerAddress()[0]);
+    }
+
+    void onAdvertisingStart(const AdvertisingStartEvent &event) override {
+        serial.printf("[GAP] Advertising started.\r\n");
+    }
+
+    void onAdvertisingEnd(const AdvertisingEndEvent &event) override {
+        serial.printf("[GAP] Advertising ended.\r\n");
+
+        switch (event.getStatus()) {
+            case BLE_ERROR_NONE:
+                if (event.isConnected()) {
+                    serial.printf("[GAP] Advertising stopped — device successfully connected.\r\n");
+                } else {
+                    serial.printf("[GAP] Advertising ended normally (no connection).\r\n");
+                }
+                break;
+            case BLE_ERROR_BUFFER_OVERFLOW:
+                serial.printf("[GAP] Buffer overflow during advertising data setup.\r\n");
+                break;
+            case BLE_ERROR_INVALID_PARAM:
+                serial.printf("[GAP] Invalid advertising parameter.\r\n");
+                break;
+            case BLE_ERROR_INVALID_STATE:
+                serial.printf("[GAP] Invalid GAP state — advertising stopped unexpectedly.\r\n");
+                break;
+            case BLE_ERROR_NO_MEM:
+                serial.printf("[GAP] Out of memory — could not allocate advertising resources.\r\n");
+                break;
+            case BLE_ERROR_OPERATION_NOT_PERMITTED:
+                serial.printf("[GAP] Operation not permitted — invalid advertising state.\r\n");
+                break;
+            case BLE_ERROR_INITIALIZATION_INCOMPLETE:
+                serial.printf("[GAP] Initialization incomplete — cannot advertise yet.\r\n");
+                break;
+            case BLE_ERROR_ALREADY_INITIALIZED:
+                serial.printf("[GAP] BLE stack already initialized — redundant start prevented.\r\n");
+                break;
+            case BLE_ERROR_UNSPECIFIED:
+                serial.printf("[GAP] Advertising stopped due to unspecified internal error.\r\n");
+                break;
+            case BLE_ERROR_NOT_FOUND:
+                serial.printf("[GAP] Advertising handle or data not found.\r\n");
+                break;
+            case BLE_ERROR_TIMEOUT:
+                serial.printf("[GAP] Advertising timeout — no connections established.\r\n");
+                break;
+            case BLE_ERROR_LIMIT_REACHED:
+                serial.printf("[GAP] Advertising limit reached — maximum events exceeded.\r\n");
+                break;
+            default:
+                serial.printf("[GAP] Advertising ended with unknown status code: %u\r\n", event.getStatus());
+                break;
+        }
+    }
+
+    void onConnectionComplete(const ConnectionCompleteEvent &event) override {
+        if (event.getStatus() == BLE_ERROR_NONE)
+            serial.printf("[GAP] Device connected!\r\n");
+        else
+            serial.printf("[GAP] Connection failed. Status: %u\r\n", event.getStatus());
+    }
+
+    void onDisconnectionComplete(const DisconnectionCompleteEvent &event) override {
+        serial.printf("[GAP] Device disconnected. Restarting advertising...\r\n");
+    }
+};
+
+GapEventHandler THE_gap_EvtHandler;
+
+// ---------- Advertising Functions ----------
+void advertise() {
+    ble_error_t error = gap.setAdvertisingParameters(LEGACY_ADVERTISING_HANDLE, advertising_parameters);
+    if (error) {
+        serial.printf("[ERROR] setAdvertisingParameters() failed: %u\r\n", error);
+        return;
+    }
+
+    AdvertisingDataSimpleBuilder<LEGACY_ADVERTISING_MAX_SIZE> adv_builder;
+    adv_builder.setFlags()
+               .setName("Paige's BLE")
+               .setAppearance(adv_data_appearance_t::GENERIC_THERMOMETER)
+               .setLocalService(ATT_UUID_THERM_TEMP_F);
+
+    error = gap.setAdvertisingPayload(LEGACY_ADVERTISING_HANDLE, adv_builder.getAdvertisingData());
+    if (error) {
+        serial.printf("[ERROR] setAdvertisingPayload() failed: %u\r\n", error);
+        return;
+    }
+
+    error = gap.startAdvertising(LEGACY_ADVERTISING_HANDLE);
+    if (error) {
+        serial.printf("[ERROR] startAdvertising() failed: %u\r\n", error);
+        return;
+    }
+
+    serial.printf(
+        "\r\n[BLE] Advertising started\r\n");
+}
+
+// ---------- Temperature Update ----------
+void update_temperature(float temp_c) {
+    const int8_t exponent = -1; // 1 decimal place → exponent = -1
+    const int32_t mantissa = static_cast<int32_t>(temp_c * 10.0f);
+
+    const uint32_t ieee11073 =
+        ((uint32_t)(uint8_t)exponent << 24) | (mantissa & 0x00FFFFFF);
+
+    uint8_t payload[5];
+    payload[0] = 0x00;
+    payload[1] = static_cast<uint8_t>(ieee11073 & 0xFF);
+    payload[2] = static_cast<uint8_t>((ieee11073 >> 8) & 0xFF);
+    payload[3] = static_cast<uint8_t>((ieee11073 >> 16) & 0xFF);
+    payload[4] = static_cast<uint8_t>((ieee11073 >> 24) & 0xFF);
+
+    ble_error_t err = gatt_server.write(
+        temperature_characteristic.getValueHandle(),
+        payload,
+        sizeof(payload)
+    );
+
+    if (err == BLE_ERROR_NONE) {
+        int whole = static_cast<int>(temp_c);
+        int frac = static_cast<int>((temp_c - whole) * 10.0f);
+        if (frac < 0) frac = -frac;
+        serial.printf("[GATT] Updated 0x2A1C Temperature: %d.%d °C\r\n", whole, frac);
+    } else {
+        serial.printf("[GATT] Update failed (error %u)\r\n", err);
+    }
+}
+
+// ---------- BLE Init ----------
+void on_init_complete(BLE::InitializationCompleteCallbackContext *params) {
+    advertise();
+    gap.setEventHandler(&THE_gap_EvtHandler);
+
+    ble_error_t service_error = gatt_server.addService(temperature_service);
+    if (service_error == BLE_ERROR_NONE)
+        serial.printf("Added Health Thermometer Service with characteristic 0x2A1C\r\n");
+    else
+        serial.printf("Failed to add service (error %u)\r\n", service_error);
+}
+
+void schedule_ble_events(BLE::OnEventsToProcessCallbackContext *context) {
+    event_queue.call(mbed::Callback<void()>(&context->ble, &BLE::processEvents));
+}
+
+// ---------- Sensor Function ----------
+void measure_temp() {
+    I2C sensor_bus(I2C_SDA1, I2C_SCL1);
+    uint8_t subvol_open[] = {0xA0, 0x00, 0x00};
+    uint8_t subvol_close[] = {0x80, 0x00, 0x00};
+    uint8_t subaddr[] = {0x1E, 0x00, 0x00};
+    int resp = 4;
+
+    const int readaddr = 0x88;
+    const int writeaddr = 0x88;
+    char readData[4] = {0};
+    uint16_t upperID = 0, lowerID = 0;
+    uint32_t fullID = 0;
+
+    resp = sensor_bus.write(writeaddr, (const char *)subvol_open, sizeof(subvol_open), false);
+    if (resp != 0) serial.printf("Oh no! I failed to talk to temp sensor. (Returned: %d)\n\r", resp);
+
+    resp = sensor_bus.write(writeaddr, (const char *)subaddr, sizeof(subaddr), true);
+    if (sensor_bus.read(readaddr, readData, 3) != 0)
+        serial.printf("Oh no! I failed to listen to temp sensor.\n\r");
+
+    if (readData[0] != 0x81)
+        serial.printf("Upper ID read not successful.\n\r");
+    else {
+        upperID = (readData[1] << 8) | readData[2];
+        serial.printf("Upper ID is: %d\n\r", upperID);
+    }
+
+    subaddr[0] = 0x1F;
+    resp = sensor_bus.write(writeaddr, (const char *)subaddr, sizeof(subaddr), true);
+    sensor_bus.read(readaddr, readData, 3);
+    if (readData[0] != 0x81)
+        serial.printf("Lower ID read not successful.\n\r");
+    else {
+        lowerID = (readData[1] << 8) | readData[2];
+        serial.printf("Lower ID is: %d\n\r", lowerID);
+    }
+
+    if (lowerID != 0 && upperID != 0) {
+        fullID = (upperID << 16) | lowerID;
+        serial.printf("ID is: %u\n\r", fullID);
+    }
+
+    resp = sensor_bus.write(writeaddr, (const char *)subvol_close, sizeof(subvol_close), false);
+
+    int32_t humidity = 0;
+    while (true) {
+        thread_sleep_for(1000);
+        resp = sensor_bus.write(writeaddr, (const char *)subvol_close, 0);
+        thread_sleep_for(35);
+        sensor_bus.read(readaddr, readData, 4);
+
+        serial.printf("Status bits: %d\n\r", readData[0] >> 6);
+        humidity = ((readData[0] & 0x3F) << 8) | readData[1];
+        serial.printf("Humidity %%: %u\n\r", (humidity * 100 / 16383));
+
+        uint16_t raw_temp = ((readData[2] << 8) | readData[3]) >> 2;
+        float temperature_c = (raw_temp / 16383.0f) * 165.0f - 40.0f;
+
+    }
+}
+
+// ---------- Main ----------
+int main() {
+    DigitalOut i2cbuspull(P1_0);
+    i2cbuspull.write(1);
+    DigitalOut sensor_pwr(P0_22);
+    sensor_pwr.write(1);
+    thread_sleep_for(1);
+
+    tempthread.start(measure_temp);
+    event_queue.dispatch_forever();
+}
